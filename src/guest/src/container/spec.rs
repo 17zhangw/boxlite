@@ -266,13 +266,23 @@ fn find_group_in_group_file(rootfs: &str, name: &str) -> BoxliteResult<u32> {
 
 /// Build default Linux capabilities matching Docker/OCI defaults.
 fn build_default_capabilities() -> BoxliteResult<oci_spec::runtime::LinuxCapabilities> {
+    build_capabilities(false)
+}
+
+fn build_capabilities(
+    include_sys_admin: bool,
+) -> BoxliteResult<oci_spec::runtime::LinuxCapabilities> {
     let caps = default_capabilities();
+    let mut privileged_caps = caps.clone();
+    if include_sys_admin {
+        privileged_caps.insert(oci_spec::runtime::Capability::SysAdmin);
+    }
 
     LinuxCapabilitiesBuilder::default()
-        .bounding(caps.clone())
-        .effective(caps.clone())
+        .bounding(privileged_caps.clone())
+        .effective(privileged_caps.clone())
         .inheritable(caps.clone())
-        .permitted(caps.clone())
+        .permitted(privileged_caps)
         .ambient(caps)
         .build()
         .map_err(|e| BoxliteError::Internal(format!("Failed to build capabilities: {}", e)))
@@ -341,19 +351,19 @@ fn build_process_spec(
         .map_err(|e| BoxliteError::Internal(format!("Failed to build process spec: {}", e)))
 }
 
-/// Build an OCI `Process` for a TTY tenant exec, with `terminal=true`.
+/// Build an OCI `Process` for a tenant exec.
 ///
-/// libcontainer 0.6's `check_terminal` rejects a console socket unless the
-/// process declares `terminal=true` (and the build is detached). The tenant
-/// builder has no per-exec terminal setter, so this Process is serialized to a
-/// process.json and passed via `ContainerBuilder::with_process`. Same shape as
-/// `build_process_spec` but with the terminal flag on.
-pub(crate) fn build_tty_exec_process(
+/// The explicit process spec is required for TTY execs and for the opt-in FUSE
+/// capability. libcontainer's tenant capability helper cannot add a capability
+/// to effective/permitted/bounding without also adding it to ambient when the
+/// container's base process has inheritable capabilities.
+pub(crate) fn build_exec_process(
     args: &[String],
     env: &[String],
     cwd: &str,
     uid: u32,
     gid: u32,
+    terminal: bool,
 ) -> BoxliteResult<oci_spec::runtime::Process> {
     let user = UserBuilder::default()
         .uid(uid)
@@ -361,16 +371,18 @@ pub(crate) fn build_tty_exec_process(
         .build()
         .map_err(|e| BoxliteError::Internal(format!("Failed to build user spec: {}", e)))?;
 
+    let include_sys_admin = env.iter().any(|entry| entry == "BOXLITE_CAP_SYS_ADMIN=1");
+
     ProcessBuilder::default()
-        .terminal(true)
+        .terminal(terminal)
         .user(user)
         .args(args.to_vec())
         .env(env)
         .cwd(cwd)
-        .capabilities(build_default_capabilities()?)
+        .capabilities(build_capabilities(include_sys_admin)?)
         .no_new_privileges(false)
         .build()
-        .map_err(|e| BoxliteError::Internal(format!("Failed to build tty exec process: {}", e)))
+        .map_err(|e| BoxliteError::Internal(format!("Failed to build exec process: {}", e)))
 }
 
 /// Build root filesystem specification
